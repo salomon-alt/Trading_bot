@@ -615,3 +615,39 @@ def generate_signal(df: pd.DataFrame):
             "reasons": reasons
 
         }
+
+    except Exception as e:
+
+        logging.error(
+            f"Ошибка indicators.py: {e}"
+        )
+
+        logging.error(
+            traceback.format_exc()
+        )
+
+        return {
+
+            "signal": "HOLD",
+
+            "score": 0,
+
+            "score_buy": 0,
+
+            "score_sell": 0,
+
+            "trend": "UNKNOWN",
+
+            "price": 0,
+
+            "rsi": 0,
+
+            "adx": 0,
+
+            "stop": None,
+
+            "take": None,
+
+            "reasons": []
+
+        }
