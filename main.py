@@ -1,11 +1,19 @@
-import traceback
-import sys
+print("MAIN START")
 
-try:
-    print("MAIN START")
-except Exception:
-    traceback.print_exc()
-    sys.exit(1)
+print("1")
+init_db()
+
+print("2")
+init_client(TOKEN)
+
+print("3")
+
+while True:
+    print("4")
+    main_loop()
+
+    print("5")
+    time.sleep(SLEEP_SECONDS)
 
 
 import logging
