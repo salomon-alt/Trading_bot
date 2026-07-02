@@ -1,3 +1,13 @@
+import traceback
+import sys
+
+try:
+    print("MAIN START")
+except Exception:
+    traceback.print_exc()
+    sys.exit(1)
+
+
 import logging
 import time
 
