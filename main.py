@@ -1,21 +1,3 @@
-print("MAIN START")
-
-print("1")
-init_db()
-
-print("2")
-init_client(TOKEN)
-
-print("3")
-
-while True:
-    print("4")
-    main_loop()
-
-    print("5")
-    time.sleep(SLEEP_SECONDS)
-
-
 import logging
 import time
 
@@ -909,6 +891,27 @@ def stars(score: int):
 
     if score >= 60:
         return "★★☆☆☆"
+
+    if __name__ == "__main__":
+
+    print("MAIN START")
+
+    print("1")
+    init_db()
+
+    print("2")
+    init_client(TOKEN)
+
+    print("3")
+
+    while True:
+
+        print("4")
+        main_loop()
+
+        print("5")
+
+        time.sleep(SLEEP_SECONDS)
 
     return "★☆☆☆☆"
 
