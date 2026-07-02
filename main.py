@@ -892,8 +892,11 @@ def stars(score: int):
     if score >= 60:
         return "★★☆☆☆"
 
-    if __name__ == "__main__":
 
+
+    
+    if __name__ == "__main__":
+    
     print("MAIN START")
 
     print("1")
