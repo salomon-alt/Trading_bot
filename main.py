@@ -194,177 +194,63 @@ def calculate_total_score(
 # Часть 3 Анализ инструмента
 # ==========================================================
 
-def analyze_ticker(ticker: str) -> Optional[Dict[str, Any]]:
-
-    logging.info(f"Начинаем анализ {ticker}")
+def def analyze_ticker(ticker):
 
     figi = get_figi_by_ticker(ticker)
-
     if not figi:
-        logging.warning(f"{ticker}: FIGI не найден")
         return None
 
     signals = {}
 
-    # Получаем сигналы всех таймфреймов
-
-    for timeframe in get_timeframes_for_ticker(ticker):
-
-        days = INTERVAL_DAYS.get(timeframe, 90)
+    for tf in get_timeframes_for_ticker(ticker):
 
         df = get_candles(
-            figi=figi,
-            interval_key=timeframe,
-            days=days,
+            figi,
+            tf,
+            INTERVAL_DAYS.get(tf, 90),
             ticker=ticker
         )
 
         if df.empty:
-            logging.info(f"{ticker}: нет данных {timeframe}")
-            return None
+            continue
 
-        signal = generate_signal(df)
+        signals[tf] = generate_signal(df)
 
-        signals[timeframe] = signal
+    # минимум DAY + 4H
+    if "day" not in signals or "4h" not in signals:
+        return None
 
-        logging.info(
-            f"{ticker} {timeframe}: "
-            f"{signal['signal']} "
-            f"score={signal['score']}"
-        )
-
-    # Проверяем наличие всех ТФ
-
-    required = ["week", "day", "4h", "1h"]
-
-    for tf in required:
-
-        if tf not in signals:
-
-            logging.info(f"{ticker}: отсутствует {tf}")
-
-            return None
-
-    week = signals["week"]
     day = signals["day"]
     h4 = signals["4h"]
-    h1 = signals["1h"]
 
-    # Day HOLD сразу исключаем
-
-    if day["signal"] == "HOLD":
-
-        logging.info(f"{ticker}: DAY = HOLD")
-
+    # мягкая фильтрация
+    if day["score"] < 40:
         return None
 
-    # Недельный тренд
+    conflict_penalty = 0
 
-    if week["adx"] < MIN_ADX_WEEK:
+    if h4["signal"] != "HOLD" and h4["signal"] != day["signal"]:
+        conflict_penalty += 15
 
-        logging.info(
-            f"{ticker}: "
-            f"Week ADX={week['adx']} "
-            f"< {MIN_ADX_WEEK}"
-        )
+    week_bias = 0
 
+    if "week" in signals:
+        if signals["week"]["signal"] == day["signal"]:
+            week_bias = 10
+
+    total_signal, buy, sell = calculate_v2_score(signals)
+
+    score = max(buy, sell) - conflict_penalty + week_bias
+
+    if score < 55:
         return None
-
-    # Дневной сигнал
-
-    if day["score"] < MIN_DAY_SCORE:
-
-        logging.info(
-            f"{ticker}: "
-            f"Day score={day['score']}"
-        )
-
-        return None
-
-    # Week должен совпадать с Day
-
-    if (
-        week["signal"] != "HOLD"
-        and
-        week["signal"] != day["signal"]
-    ):
-
-        logging.info(
-            f"{ticker}: "
-            f"Week={week['signal']} "
-            f"Day={day['signal']}"
-        )
-
-        return None
-
-    # 4H
-
-    if (
-        h4["signal"] != "HOLD"
-        and
-        h4["signal"] != day["signal"]
-    ):
-
-        logging.info(f"{ticker}: 4H против Day")
-
-        return None
-
-    # 1H
-
-    if (
-        h1["signal"] != "HOLD"
-        and
-        h1["signal"] != day["signal"]
-    ):
-
-        logging.info(f"{ticker}: 1H против Day")
-
-        return None
-
-    total = calculate_total_score(signals)
-
-    logging.info(
-        f"{ticker}: "
-        f"BUY={total['buy']} "
-        f"SELL={total['sell']} "
-        f"TOTAL={total['score']}"
-    )
-
-    if total["signal"] != day["signal"]:
-
-        logging.info(
-            f"{ticker}: итоговое направление не совпало"
-        )
-
-        return None
-
-    if total["score"] < MIN_TOTAL_SCORE:
-
-        logging.info(
-            f"{ticker}: слабый сигнал "
-            f"{total['score']}"
-        )
-
-        return None
-
-    logging.info(
-        f"{ticker}: "
-        f"сигнал подтвержден "
-        f"{total['score']}%"
-    )
 
     return {
-
         "ticker": ticker,
-
         "signals": signals,
-
-        "rating": total["score"],
-
-        "direction": total["signal"],
-
-        "stars": stars(total["score"])
-
+        "rating": int(score),
+        "direction": total_signal,
+        "stars": stars(int(score))
     }
 
     
@@ -373,24 +259,64 @@ def analyze_ticker(ticker: str) -> Optional[Dict[str, Any]]:
 # Часть 4 Анализ одного тикера
 # ==========================================================
 
-def analyze_ticker(
-    ticker: str
-) -> Optional[Dict[str, Any]]:
-
-    logging.info(f"Анализ {ticker}")
+def analyze_ticker(ticker):
 
     figi = get_figi_by_ticker(ticker)
-
     if not figi:
-
-        logging.warning(
-            f"{ticker}: FIGI не найден"
-        )
-
         return None
 
     signals = {}
 
+    for tf in get_timeframes_for_ticker(ticker):
+
+        df = get_candles(
+            figi,
+            tf,
+            INTERVAL_DAYS.get(tf, 90),
+            ticker=ticker
+        )
+
+        if df.empty:
+            continue
+
+        signals[tf] = generate_signal(df)
+
+    # минимум DAY + 4H
+    if "day" not in signals or "4h" not in signals:
+        return None
+
+    day = signals["day"]
+    h4 = signals["4h"]
+
+    # мягкая фильтрация
+    if day["score"] < 40:
+        return None
+
+    conflict_penalty = 0
+
+    if h4["signal"] != "HOLD" and h4["signal"] != day["signal"]:
+        conflict_penalty += 15
+
+    week_bias = 0
+
+    if "week" in signals:
+        if signals["week"]["signal"] == day["signal"]:
+            week_bias = 10
+
+    total_signal, buy, sell = calculate_v2_score(signals)
+
+    score = max(buy, sell) - conflict_penalty + week_bias
+
+    if score < 55:
+        return None
+
+    return {
+        "ticker": ticker,
+        "signals": signals,
+        "rating": int(score),
+        "direction": total_signal,
+        "stars": stars(int(score))
+    }
     # --------------------------------------------
     # Получаем сигналы по всем таймфреймам
     # --------------------------------------------
@@ -980,3 +906,37 @@ if __name__ == "__main__":
     finally:
 
         logging.info("BOT STOPPED")
+
+
+def calculate_v2_score(signals):
+
+    weights = {
+        "week": 0.2,
+        "day": 0.4,
+        "4h": 0.25,
+        "1h": 0.15
+    }
+
+    buy = 0
+    sell = 0
+
+    for tf, w in weights.items():
+
+        if tf not in signals:
+            continue
+
+        s = signals[tf]
+
+        if s["signal"] == "BUY":
+            buy += s["score"] * w
+
+        elif s["signal"] == "SELL":
+            sell += s["score"] * w
+
+    if buy > sell:
+        return "BUY", buy, sell
+
+    if sell > buy:
+        return "SELL", buy, sell
+
+    return "HOLD", buy, sell
