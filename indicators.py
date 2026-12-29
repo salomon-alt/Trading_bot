@@ -1,247 +1,227 @@
-import logging
-import traceback
 import pandas as pd
-import ta
+import numpy as np
 
 
-# =========================================================
-# EMPTY SIGNAL
-# =========================================================
+MIN_HISTORY = 220
 
-def empty_signal():
-    return {
-        "signal": "HOLD",
+
+def _rsi(series, period=14):
+    delta = series.diff()
+    gain = delta.clip(lower=0)
+    loss = -delta.clip(upper=0)
+
+    avg_gain = gain.ewm(
+        alpha=1 / period, min_periods=period, adjust=False
+    ).mean()
+
+    avg_loss = loss.ewm(
+        alpha=1 / period, min_periods=period, adjust=False
+    ).mean()
+
+    rs = avg_gain / avg_loss.replace(0, np.nan)
+    return 100 - (100 / (1 + rs))
+
+
+def _calculate_adx(df, period=14):
+    high = df["high"]
+    low = df["low"]
+    close = df["close"]
+
+    plus_dm = high.diff()
+    minus_dm = -low.diff()
+
+    plus_dm = plus_dm.where(
+        (plus_dm > minus_dm) & (plus_dm > 0), 0
+    )
+    minus_dm = minus_dm.where(
+        (minus_dm > plus_dm) & (minus_dm > 0), 0
+    )
+
+    previous_close = close.shift(1)
+
+    tr = pd.concat([
+        high - low,
+        (high - previous_close).abs(),
+        (low - previous_close).abs()
+    ], axis=1).max(axis=1)
+
+    atr = tr.ewm(
+        alpha=1 / period, min_periods=period, adjust=False
+    ).mean()
+
+    plus_di = 100 * plus_dm.ewm(
+        alpha=1 / period, min_periods=period, adjust=False
+    ).mean() / atr.replace(0, np.nan)
+
+    minus_di = 100 * minus_dm.ewm(
+        alpha=1 / period, min_periods=period, adjust=False
+    ).mean() / atr.replace(0, np.nan)
+
+    dx = (
+        100 * (plus_di - minus_di).abs()
+        / (plus_di + minus_di).replace(0, np.nan)
+    )
+
+    adx = dx.ewm(
+        alpha=1 / period, min_periods=period, adjust=False
+    ).mean()
+
+    return adx, plus_di, minus_di, atr
+
+
+def generate_signal(data):
+    result = {
+        "direction": "HOLD",
         "score": 0,
-        "score_buy": 0,
-        "score_sell": 0,
-        "trend": "UNKNOWN",
-        "price": 0,
-        "rsi": 0,
-        "adx": 0,
-        "stop": None,
-        "take": None,
-        "reasons": []
+        "price": None,
+        "stop_loss": None,
+        "take_profit": None,
+        "reason": "Недостаточно данных"
     }
 
-
-# =========================================================
-# MAIN ENGINE V2
-# =========================================================
-
-def generate_signal(df: pd.DataFrame):
-
     try:
-        if df is None or df.empty:
-            return empty_signal()
+        if data is None or len(data) < MIN_HISTORY:
+            return result
 
-        # ❗ WEEK FIX: защита от мусора
-        if len(df) < 60:
-            r = empty_signal()
-            r["price"] = float(df["close"].iloc[-1])
-            return r
+        df = data.copy()
+        df.columns = [str(c).lower() for c in df.columns]
 
-        df = df.copy()
+        required = {"open", "high", "low", "close", "volume"}
+        if not required.issubset(df.columns):
+            result["reason"] = "В данных отсутствуют необходимые столбцы"
+            return result
 
-        # =====================================================
-        # INDICATORS
-        # =====================================================
+        for col in required:
+            df[col] = pd.to_numeric(df[col], errors="coerce")
 
-        df["rsi"] = ta.momentum.RSIIndicator(df["close"], 14).rsi()
+        df = df.sort_index()
+        df = df.dropna(subset=list(required))
 
-        df["ema20"] = ta.trend.EMAIndicator(df["close"], 20).ema_indicator()
-        df["ema50"] = ta.trend.EMAIndicator(df["close"], 50).ema_indicator()
+        if len(df) < MIN_HISTORY:
+            return result
 
-        ema_long = 200 if len(df) >= 220 else 100
-        df["ema200"] = ta.trend.EMAIndicator(df["close"], ema_long).ema_indicator()
+        close = df["close"]
 
-        macd = ta.trend.MACD(df["close"])
-        df["macd"] = macd.macd()
-        df["macd_signal"] = macd.macd_signal()
-        df["macd_hist"] = macd.macd_diff()
+        df["ema20"] = close.ewm(span=20, adjust=False).mean()
+        df["ema50"] = close.ewm(span=50, adjust=False).mean()
+        df["ema200"] = close.ewm(span=200, adjust=False).mean()
 
-        adx = ta.trend.ADXIndicator(df["high"], df["low"], df["close"], 14)
-        df["adx"] = adx.adx()
-        df["di_plus"] = adx.adx_pos()
-        df["di_minus"] = adx.adx_neg()
+        df["rsi"] = _rsi(close)
 
-        atr = ta.volatility.AverageTrueRange(df["high"], df["low"], df["close"], 14)
-        df["atr"] = atr.average_true_range()
+        ema12 = close.ewm(span=12, adjust=False).mean()
+        ema26 = close.ewm(span=26, adjust=False).mean()
+        df["macd"] = ema12 - ema26
+        df["macd_signal"] = df["macd"].ewm(
+            span=9, adjust=False
+        ).mean()
 
-        bb = ta.volatility.BollingerBands(df["close"], 20, 2)
-        df["bb_high"] = bb.bollinger_hband()
-        df["bb_low"] = bb.bollinger_lband()
-        df["bb_mid"] = bb.bollinger_mavg()
+        (
+            df["adx"],
+            df["plus_di"],
+            df["minus_di"],
+            df["atr"]
+        ) = _calculate_adx(df)
 
-        # ✔ FIX: volume_sma (БЫЛ БАГ)
+        df["bb_mid"] = close.rolling(20).mean()
+        bb_std = close.rolling(20).std()
+        df["bb_upper"] = df["bb_mid"] + 2 * bb_std
+        df["bb_lower"] = df["bb_mid"] - 2 * bb_std
+
         df["volume_sma"] = df["volume"].rolling(20).mean()
 
-        df = df.bfill().dropna()
+        # Используем только последнюю строку с рассчитанными индикаторами.
+        df = df.replace([np.inf, -np.inf], np.nan).dropna()
 
-        if len(df) < 10:
-            return empty_signal()
+        if df.empty:
+            return result
 
         last = df.iloc[-1]
-        prev = df.iloc[-2]
+        previous = df.iloc[-2]
 
-        score_buy = 0
-        score_sell = 0
-        buy_reasons = []
-        sell_reasons = []
+        price = float(last["close"])
+        atr = float(last["atr"])
 
-        trend = "SIDEWAYS"
+        if price <= 0 or atr <= 0:
+            result["reason"] = "Некорректная цена или ATR"
+            return result
 
-        # =====================================================
-        # TREND
-        # =====================================================
+        buy_score = 0
+        sell_score = 0
 
-        ema_up = last["ema20"] > last["ema50"] > last["ema200"]
-        ema_down = last["ema20"] < last["ema50"] < last["ema200"]
-
-        if ema_up:
-            trend = "UP"
-            score_buy += 30
-            buy_reasons.append("EMA тренд вверх")
-
-        elif ema_down:
-            trend = "DOWN"
-            score_sell += 30
-            sell_reasons.append("EMA тренд вниз")
-
-        # =====================================================
-        # ADX
-        # =====================================================
+        if last["ema50"] > last["ema200"]:
+            buy_score += 30
+        elif last["ema50"] < last["ema200"]:
+            sell_score += 30
 
         if last["adx"] >= 20:
-
-            if trend == "UP":
-                score_buy += 10
-            elif trend == "DOWN":
-                score_sell += 10
-
-        # =====================================================
-        # DI
-        # =====================================================
-
-        if last["di_plus"] > last["di_minus"]:
-            score_buy += 10
-        else:
-            score_sell += 10
-
-        # =====================================================
-        # MACD
-        # =====================================================
+            if last["plus_di"] > last["minus_di"]:
+                buy_score += 10
+            elif last["minus_di"] > last["plus_di"]:
+                sell_score += 10
 
         if (
-            prev["macd"] < prev["macd_signal"]
-            and last["macd"] > last["macd_signal"]
+            last["macd"] > last["macd_signal"]
+            and previous["macd"] <= previous["macd_signal"]
         ):
-            score_buy += 20
-            buy_reasons.append("MACD crossover")
+            buy_score += 20
 
-        elif (
-            prev["macd"] > prev["macd_signal"]
-            and last["macd"] < last["macd_signal"]
+        if (
+            last["macd"] < last["macd_signal"]
+            and previous["macd"] >= previous["macd_signal"]
         ):
-            score_sell += 20
-            sell_reasons.append("MACD down cross")
+            sell_score += 20
 
-        # =====================================================
-        # RSI
-        # =====================================================
+        if 50 < last["rsi"] < 70:
+            buy_score += 10
+        elif 30 < last["rsi"] < 50:
+            sell_score += 10
 
-        if trend == "UP":
-            if 45 <= last["rsi"] <= 65:
-                score_buy += 10
-            elif last["rsi"] > 75:
-                score_sell += 10
+        if price > last["bb_mid"]:
+            buy_score += 10
+        elif price < last["bb_mid"]:
+            sell_score += 10
 
-        elif trend == "DOWN":
-            if 35 <= last["rsi"] <= 55:
-                score_sell += 10
-            elif last["rsi"] < 30:
-                score_buy += 10
+        if last["volume"] > last["volume_sma"]:
+            if price > last["bb_mid"]:
+                buy_score += 10
+            elif price < last["bb_mid"]:
+                sell_score += 10
 
-        # =====================================================
-        # BOLLINGER
-        # =====================================================
+        if price > last["ema20"] > last["ema50"]:
+            buy_score += 10
+        elif price < last["ema20"] < last["ema50"]:
+            sell_score += 10
 
-        if last["close"] > last["bb_high"]:
-            score_sell += 10
+        if buy_score >= 60 and buy_score > sell_score:
+            direction = "BUY"
+            score = buy_score
+            stop = price - 2 * atr
+            take = price + 4 * atr
 
-        elif last["close"] < last["bb_low"]:
-            score_buy += 10
+        elif sell_score >= 60 and sell_score > buy_score:
+            direction = "SELL"
+            score = sell_score
+            stop = price + 2 * atr
+            take = price - 4 * atr
 
-        # =====================================================
-        # VOLUME FIX
-        # =====================================================
-
-        if last["volume_sma"] > 0:
-
-            ratio = last["volume"] / last["volume_sma"]
-
-            if ratio > 1.5:
-                if trend == "UP":
-                    score_buy += 10
-                elif trend == "DOWN":
-                    score_sell += 10
-
-        # =====================================================
-        # MOMENTUM
-        # =====================================================
-
-        momentum = (
-            last["close"] - df["close"].iloc[-5]
-        ) / df["close"].iloc[-5] * 100
-
-        if momentum > 2:
-            score_buy += 10
-
-        elif momentum < -2:
-            score_sell += 10
-
-        # =====================================================
-        # FINAL SIGNAL
-        # =====================================================
-
-        threshold = 60  # V2 FIX (было 70)
-
-        signal = "HOLD"
-        reasons = []
-
-        if score_buy >= threshold and score_buy > score_sell:
-            signal = "BUY"
-            reasons = buy_reasons
-
-        elif score_sell >= threshold and score_sell > score_buy:
-            signal = "SELL"
-            reasons = sell_reasons
-
-        stop = None
-        take = None
-
-        if signal == "BUY":
-            stop = last["close"] - last["atr"] * 2
-            take = last["close"] + last["atr"] * 4
-
-        elif signal == "SELL":
-            stop = last["close"] + last["atr"] * 2
-            take = last["close"] - last["atr"] * 4
+        else:
+            direction = "HOLD"
+            score = max(buy_score, sell_score)
+            stop = None
+            take = None
 
         return {
-            "signal": signal,
-            "score": int(max(score_buy, score_sell)),
-            "score_buy": int(score_buy),
-            "score_sell": int(score_sell),
-            "trend": trend,
-            "price": round(float(last["close"]), 2),
-            "rsi": round(float(last["rsi"]), 2),
-            "adx": round(float(last["adx"]), 2),
-            "stop": round(stop, 2) if stop else None,
-            "take": round(take, 2) if take else None,
-            "reasons": reasons
+            "direction": direction,
+            "score": int(score),
+            "price": round(price, 4),
+            "stop_loss": round(stop, 4) if stop is not None else None,
+            "take_profit": round(take, 4) if take is not None else None,
+            "reason": (
+                f"BUY={buy_score}, SELL={sell_score}, "
+                f"RSI={last['rsi']:.1f}, ADX={last['adx']:.1f}"
+            )
         }
 
-    except Exception as e:
-        logging.error(f"indicator error: {e}")
-        logging.error(traceback.format_exc())
-        return empty_signal()
+    except Exception as exc:
+        result["reason"] = f"Ошибка индикаторов: {exc}"
+        return result
