@@ -1,43 +1,30 @@
+import argparse
 import logging
 import time
-
 from datetime import datetime, timezone, timedelta
 
-from typing import Dict, Any, Optional
-
-from data_fetch import (
-    get_figi_by_ticker,
-    get_candles
-)
-
+from data_fetch import get_figi_by_ticker, get_candles
 from indicators import generate_signal
-
+from database import init_db, has_recent_signal, save_signal
 from telegram_bot import send_signal
+from tickers import TICKER_GROUPS, get_timeframes_for_ticker
 
-from database import save_signal
 
-from signal_cache import is_duplicate
-
-from tickers import (
-    TICKER_GROUPS,
-    get_timeframes_for_ticker
-)
-
-# =========================================================
-# CONFIG V2
-# =========================================================
+# Часовой пояс проекта: UTC+4
+TIMEZONE = timezone(timedelta(hours=4))
 
 SLEEP_SECONDS = 7200
-TIMEZONE_OFFSET = 4
+WORK_START = 8
+WORK_END = 20
 
-WORK_START_HOUR = 8
-WORK_END_HOUR = 20
+MIN_TOTAL_SCORE = 60
+MAX_SIGNALS_PER_SCAN = 8
 
-INTERVAL_DAYS = {
-    "week": 365,
-    "day": 180,
-    "4h": 60,
-    "1h": 14
+TIMEFRAME_DAYS = {
+    "week": 2200,
+    "day": 400,
+    "4h": 90,
+    "1h": 90
 }
 
 TIMEFRAME_WEIGHTS = {
@@ -47,239 +34,344 @@ TIMEFRAME_WEIGHTS = {
     "1h": 0.10
 }
 
-MIN_TOTAL_SCORE = 60
-
-
 logging.basicConfig(
     level=logging.INFO,
-    format="%(asctime)s | %(levelname)s | %(message)s"
+    format="%(asctime)s | %(levelname)s | %(message)s",
+    handlers=[
+        logging.FileHandler("trading_bot.log", encoding="utf-8"),
+        logging.StreamHandler()
+    ]
 )
 
-# =========================================================
-# TIME HELPERS
-# =========================================================
-
-def is_working_hours():
-    now = datetime.now(timezone.utc) + timedelta(hours=TIMEZONE_OFFSET)
-    return WORK_START_HOUR <= now.hour < WORK_END_HOUR
+logger = logging.getLogger(__name__)
 
 
-def seconds_until_work_start():
-    now = datetime.now(timezone.utc) + timedelta(hours=TIMEZONE_OFFSET)
-    target = now.replace(hour=WORK_START_HOUR, minute=0, second=0, microsecond=0)
+def get_all_tickers():
+    """Формирует единый список тикеров без повторений."""
+    result = []
 
-    if now.hour >= WORK_END_HOUR:
-        target += timedelta(days=1)
+    for group in TICKER_GROUPS.values():
+        result.extend(group)
 
-    return int((target - now).total_seconds())
+    return list(dict.fromkeys(result))
 
-# =========================================================
-# SCORE ENGINE (ONLY ONE VERSION - FIXED)
-# =========================================================
 
-def calculate_total_score(signals: Dict[str, Dict[str, Any]]):
-    buy = 0.0
-    sell = 0.0
+def calculate_total_score(signals):
+    """
+    Рассчитывает средневзвешенный рейтинг только по таймфреймам,
+    на которых есть направленный сигнал.
 
-    for tf, w in TIMEFRAME_WEIGHTS.items():
+    Нейтральный WEEK не обнуляет итоговый рейтинг.
+    """
+    active = []
 
-        if tf not in signals:
-            continue
+    for timeframe, signal in signals.items():
+        if signal["direction"] in ("BUY", "SELL"):
+            active.append(timeframe)
 
-        s = signals[tf]
+    if not active:
+        return 0.0
 
-        if s["signal"] == "BUY":
-            buy += s["score"] * w
+    total_weight = sum(
+        TIMEFRAME_WEIGHTS[tf] for tf in active
+    )
 
-        elif s["signal"] == "SELL":
-            sell += s["score"] * w
+    if total_weight == 0:
+        return 0.0
 
-    buy = round(buy)
-    sell = round(sell)
+    score = sum(
+        signals[tf]["score"] * TIMEFRAME_WEIGHTS[tf]
+        for tf in active
+    ) / total_weight
 
-    if buy > sell:
-        return {"signal": "BUY", "score": buy, "buy": buy, "sell": sell}
+    return round(score, 2)
 
-    elif sell > buy:
-        return {"signal": "SELL", "score": sell, "buy": buy, "sell": sell}
 
-    return {"signal": "HOLD", "score": 0, "buy": buy, "sell": sell}
+def get_direction(signals):
+    """Определяет общее направление по активным таймфреймам."""
+    directions = [
+        signal["direction"]
+        for signal in signals.values()
+        if signal["direction"] in ("BUY", "SELL")
+    ]
 
-def analyze_ticker(ticker: str):
+    if not directions:
+        return "HOLD"
+
+    buys = directions.count("BUY")
+    sells = directions.count("SELL")
+
+    if buys > sells:
+        return "BUY"
+
+    if sells > buys:
+        return "SELL"
+
+    return "HOLD"
+
+
+def analyze_ticker(ticker):
+    logger.info("Анализ %s", ticker)
 
     figi = get_figi_by_ticker(ticker)
 
     if not figi:
-        logging.warning(f"{ticker}: FIGI not found")
+        logger.warning("%s: FIGI не найден или неоднозначен", ticker)
         return None
 
     signals = {}
 
-    # =====================================================
-    # COLLECT ALL TIMEFRAMES
-    # =====================================================
+    for timeframe in get_timeframes_for_ticker(ticker):
+        days = TIMEFRAME_DAYS.get(timeframe)
 
-    for tf in get_timeframes_for_ticker(ticker):
+        if not days:
+            continue
 
-        days = INTERVAL_DAYS.get(tf, 90)
-
-        df = get_candles(figi, tf, days, ticker=ticker)
-
-        if df is None or df.empty:
-            logging.info(f"{ticker}: no data {tf}")
-            return None
-
-        signal = generate_signal(df)
-
-        signals[tf] = signal
-
-        logging.info(
-            f"{ticker} {tf}: {signal['signal']} score={signal['score']}"
+        df = get_candles(
+            figi=figi,
+            interval_key=timeframe,
+            days=days,
+            ticker=ticker
         )
 
-    # =====================================================
-    # SAFETY CHECK
-    # =====================================================
+        if df is None or len(df) < 220:
+            logger.warning(
+                "%s: недостаточно свечей для %s: %s",
+                ticker,
+                timeframe,
+                0 if df is None else len(df)
+            )
+            continue
 
-    required = ["week", "day", "4h", "1h"]
+        signal = generate_signal(df)
+        signals[timeframe] = signal
 
-    if not all(tf in signals for tf in required):
+        logger.info(
+            "%s | %s | %s | score=%s",
+            ticker,
+            timeframe,
+            signal["direction"],
+            signal["score"]
+        )
+
+    # Дневной таймфрейм обязателен.
+    day_signal = signals.get("day")
+
+    if not day_signal:
         return None
 
-    week = signals["week"]
-    day = signals["day"]
-
-    # =====================================================
-    # CORE FILTERS (V2 FIXED)
-    # =====================================================
-
-    # ❌ DAY HOLD = skip
-    if day["signal"] == "HOLD":
+    if day_signal["direction"] not in ("BUY", "SELL"):
         return None
 
-    # ❌ weak DAY
-    if day["score"] < 50:
-        return None
+    direction = day_signal["direction"]
 
-    # ❌ WEEK is NOT filter anymore
-    # only influence score later
+    # Старшие/младшие активные таймфреймы не должны противоречить
+    # дневному направлению.
+    for timeframe in ("week", "4h", "1h"):
+        signal = signals.get(timeframe)
 
-    # =====================================================
-    # CONSISTENCY CHECKS
-    # =====================================================
+        if not signal:
+            continue
 
-    for tf in ["4h", "1h"]:
-
-        if signals[tf]["signal"] != "HOLD" and signals[tf]["signal"] != day["signal"]:
-            logging.info(f"{ticker}: TF mismatch {tf}")
+        if (
+            signal["direction"] in ("BUY", "SELL")
+            and signal["direction"] != direction
+        ):
+            logger.info(
+                "%s: конфликт направления на %s",
+                ticker,
+                timeframe
+            )
             return None
 
-    # =====================================================
-    # TOTAL SCORE
-    # =====================================================
+    total_score = calculate_total_score(signals)
 
-    total = calculate_total_score(signals)
-
-    logging.info(
-        f"{ticker}: BUY={total['buy']} SELL={total['sell']} TOTAL={total['score']}"
-    )
-
-    # ❌ final alignment
-    if total["signal"] != day["signal"]:
+    if total_score < MIN_TOTAL_SCORE:
         return None
 
-    if total["score"] < MIN_TOTAL_SCORE:
-        return None
-
+    # Для уровней риска используем дневной ATR-расчёт.
     return {
         "ticker": ticker,
-        "signals": signals,
-        "rating": total["score"],
-        "direction": total["signal"],
-        "price": day["price"]
+        "direction": direction,
+        "score": total_score,
+        "price": day_signal["price"],
+        "stop_loss": day_signal["stop_loss"],
+        "take_profit": day_signal["take_profit"],
+        "signals": signals
     }
 
-def main_loop():
 
-    logging.info("=== V2 LOOP START ===")
+def format_signal_message(signal):
+    direction_text = (
+        "ПОКУПКА" if signal["direction"] == "BUY"
+        else "ПРОДАЖА"
+    )
 
-    results = []
+    lines = [
+        f"📊 СИГНАЛ MOEX: {signal['ticker']}",
+        "",
+        f"Направление: {direction_text}",
+        f"Итоговый рейтинг: {signal['score']:.1f}",
+        f"Цена: {signal['price']}",
+        f"Стоп-лосс: {signal['stop_loss']}",
+        f"Тейк-профит: {signal['take_profit']}",
+        "",
+        "Таймфреймы:"
+    ]
 
-    all_tickers = []
-    for group in TICKER_GROUPS.values():
-        all_tickers.extend(group)
+    for timeframe in ("week", "day", "4h", "1h"):
+        item = signal["signals"].get(timeframe)
 
-    logging.info(f"Tickers: {len(all_tickers)}")
+        if not item:
+            lines.append(f"{timeframe}: нет данных")
+            continue
 
-    # =====================================================
-    # SCAN
-    # =====================================================
+        lines.append(
+            f"{timeframe}: {item['direction']} "
+            f"({item['score']} баллов)"
+        )
 
-    for ticker in all_tickers:
+    lines.extend([
+        "",
+        "⚠️ Сигнал для анализа. Сделки автоматически не совершаются."
+    ])
 
+    return "\n".join(lines)
+
+
+def scan_market():
+    logger.info("Начало сканирования рынка")
+
+    candidates = []
+
+    for ticker in get_all_tickers():
         try:
-
-            logging.info(f"Analyzing {ticker}")
-
             result = analyze_ticker(ticker)
 
             if result:
-                results.append(result)
+                candidates.append(result)
 
-        except Exception as e:
-            logging.exception(f"{ticker} error: {e}")
+        except Exception:
+            logger.exception("Ошибка анализа тикера %s", ticker)
 
+        # Дополнительная пауза между инструментами.
         time.sleep(1.5)
 
-    # =====================================================
-    # NO SIGNALS
-    # =====================================================
+    candidates.sort(
+        key=lambda item: item["score"],
+        reverse=True
+    )
 
-    if not results:
-        logging.info("No signals found")
-        return
+    sent_count = 0
 
-    # =====================================================
-    # SORT BY STRENGTH
-    # =====================================================
-
-    results.sort(key=lambda x: x["rating"], reverse=True)
-
-    MAX_SIGNALS = 8
-    sent = 0
-
-    # =====================================================
-    # SEND SIGNALS
-    # =====================================================
-
-    for r in results:
-
-        if sent >= MAX_SIGNALS:
+    for signal in candidates:
+        if sent_count >= MAX_SIGNALS_PER_SCAN:
             break
 
-        ticker = r["ticker"]
-        direction = r["direction"]
+        ticker = signal["ticker"]
+        direction = signal["direction"]
 
-        if is_duplicate(ticker, "DAY", direction):
+        if has_recent_signal(
+            ticker=ticker,
+            timeframe="DAY",
+            direction=direction,
+            hours=24
+        ):
+            logger.info(
+                "%s: повторный сигнал пропущен",
+                ticker
+            )
             continue
 
+        message = format_signal_message(signal)
+
+        try:
+            sent = send_signal(message)
+        except Exception:
+            logger.exception(
+                "%s: ошибка отправки Telegram",
+                ticker
+            )
+            continue
+
+        if not sent:
+            logger.error(
+                "%s: Telegram не подтвердил отправку",
+                ticker
+            )
+            continue
+
+        # Сохраняем сигнал только после успешной отправки.
         save_signal(
             ticker=ticker,
             timeframe="DAY",
-            signal=direction,
-            score=r["rating"],
-            price=r["price"],
-            stop=None,
-            take=None
+            direction=direction,
+            score=signal["score"],
+            price=signal["price"],
+            stop_loss=signal["stop_loss"],
+            take_profit=signal["take_profit"]
         )
 
-        send_signal(
-            f"{direction} {ticker} score={r['rating']}"
-        )
+        sent_count += 1
+        logger.info("%s: сигнал отправлен и сохранён", ticker)
 
-        logging.info(f"SENT {ticker} {direction}")
+    logger.info(
+        "Сканирование завершено. Найдено: %s, отправлено: %s",
+        len(candidates),
+        sent_count
+    )
 
-        sent += 1
-        time.sleep(1)
 
-    logging.info(f"Sent total: {sent}")
+def is_working_time():
+    now = datetime.now(TIMEZONE)
+
+    if now.weekday() >= 5:
+        return False
+
+    return WORK_START <= now.hour < WORK_END
+
+
+def run_once():
+    init_db()
+    scan_market()
+
+
+def run_forever():
+    init_db()
+
+    logger.info("Trading Bot запущен")
+
+    while True:
+        try:
+            if is_working_time():
+                scan_market()
+            else:
+                logger.info("Вне рабочего времени. Ожидание.")
+
+        except KeyboardInterrupt:
+            logger.info("Остановка пользователем")
+            break
+
+        except Exception:
+            logger.exception("Критическая ошибка цикла")
+
+        time.sleep(SLEEP_SECONDS)
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(
+        description="MOEX Trading Signal Bot"
+    )
+
+    parser.add_argument(
+        "--once",
+        action="store_true",
+        help="Выполнить одно сканирование и завершить работу"
+    )
+
+    args = parser.parse_args()
+
+    if args.once:
+        run_once()
+    else:
+        run_forever()
